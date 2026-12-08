@@ -1,0 +1,94 @@
+name: Build Zokii Menu
+
+# Run it from the GitHub mobile site: Actions > Build Zokii Menu > Run workflow
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/**"
+      - "data/**"
+      - ".github/workflows/build.yml"
+
+jobs:
+  plugin:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install compiler tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld jq curl
+
+      - name: Get OpenOrbis toolchain
+        run: |
+          set -x
+          mkdir -p toolchain
+          URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
+            | jq -r '[.assets[] | select(.name | test("tar\\.gz$"))][0].browser_download_url')
+          echo "Toolchain URL: $URL"
+          curl -L "$URL" -o toolchain.tar.gz
+          tar -xzf toolchain.tar.gz -C toolchain
+          CFS=$(find toolchain -name create-fself -type f | head -1)
+          chmod +x "$CFS"
+          # .../bin/linux/create-fself -> toolchain root is three levels up
+          OO=$(dirname "$(dirname "$(dirname "$CFS")")")
+          echo "OO_PS4_TOOLCHAIN=$GITHUB_WORKSPACE/$OO" >> "$GITHUB_ENV"
+          echo "CREATE_FSELF=$GITHUB_WORKSPACE/$CFS" >> "$GITHUB_ENV"
+
+      - name: Get GoldHEN Plugins SDK
+        run: |
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git goldhen_sdk
+          echo "GOLDHEN_SDK=$GITHUB_WORKSPACE/goldhen_sdk" >> "$GITHUB_ENV"
+          ls goldhen_sdk
+
+      - name: Compile
+        run: |
+          set -x
+          mkdir -p build
+          for f in src/*.cpp; do
+            clang++ -target x86_64-pc-freebsd12-elf -std=c++17 -fPIC -funwind-tables \
+              -fno-rtti -fvisibility=hidden -O2 -c \
+              -isysroot "$OO_PS4_TOOLCHAIN" \
+              -isystem "$OO_PS4_TOOLCHAIN/include" \
+              -isystem "$OO_PS4_TOOLCHAIN/include/c++/v1" \
+              -I"$GOLDHEN_SDK/include" -Isrc \
+              "$f" -o "build/$(basename "$f" .cpp).o"
+          done
+
+      - name: Link
+        run: |
+          set -x
+          HOOKLIB=""
+          if [ -f "$GOLDHEN_SDK/libGoldHEN_Hook.a" ]; then HOOKLIB="-lGoldHEN_Hook"; fi
+          ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" --eh-frame-hdr \
+            -L"$OO_PS4_TOOLCHAIN/lib" -L"$GOLDHEN_SDK" \
+            build/*.o -lc -lc++ -lkernel -lSceUserService -lScePad $HOOKLIB \
+            -o build/zokii_menu.elf
+
+      - name: Make PRX
+        run: |
+          set -x
+          "$CREATE_FSELF" -in=build/zokii_menu.elf -out=build/zokii_menu.oelf \
+            --lib=build/zokii_menu.prx --paid 0x3800000000000011
+          ls -la build
+
+      - name: Package
+        run: |
+          mkdir -p out/plugins out/zokii/scripts
+          cp build/zokii_menu.prx out/plugins/zokii_menu.prx
+          cp data/natives.txt data/sigs.txt out/zokii/
+          cp data/scripts/*.zs out/zokii/scripts/
+          cat > out/README.txt <<'EOF'
+          1) plugins/zokii_menu.prx  ->  /data/GoldHEN/plugins/
+          2) zokii/                  ->  /data/zokii/
+          3) Add the prx path under the GTA V title id in /data/GoldHEN/plugins.ini
+          4) In game: R2 + Square. If nothing shows, read /data/zokii/log.txt
+          EOF
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: zokii-menu
+          path: out/
